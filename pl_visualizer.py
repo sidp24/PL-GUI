@@ -62,7 +62,8 @@ regions, take line cuts through any point, and align an optical image on top of 
 DATA FORMATS
   .npz    PL-map archive holding PL_map plus x_grid_mcl / y_grid_mcl. The archive
           stores the map as [X, Y]; it is transposed to [Y, X] and the two axes
-          give the real stage coordinates used on the plots.
+          give the real stage coordinates used on the plots. GUI XY scans holding
+          PL_data plus X_plot / Y_plot meshgrids are read the same way.
   .npy    A plain 2-D array, indexed [Y, X]. Axes become pixel indices 0..N.
   .csv    A 2-D numeric matrix, or a 3-column X,Y,value table which is reshaped
   .tsv    onto its own unique X/Y grid. (.txt and .dat are read the same way.)
@@ -461,6 +462,16 @@ class PLViewer(tk.Tk):
             arr = np.load(path)
         elif suffix == ".npz":
             z = np.load(path)
+            # New-GUI XY scans store the map already as [Y, X] with meshgrid axes.
+            if all(key in z.files for key in ("PL_data", "X_plot", "Y_plot")):
+                arr = np.asarray(z["PL_data"], dtype=float)
+                xm = np.asarray(z["X_plot"], dtype=float)
+                ym = np.asarray(z["Y_plot"], dtype=float)
+                x_axis = xm[0, :] if xm[0, 0] != xm[0, -1] else xm[:, 0]
+                y_axis = ym[:, 0] if ym[0, 0] != ym[-1, 0] else ym[0, :]
+                if arr.shape != (len(y_axis), len(x_axis)):
+                    arr = arr.T
+                return arr, x_axis, y_axis
             # These PL-map archives contain coordinate axes plus the map.
             # Prefer the named map and preserve its physical coordinates.
             map_keys = ("PL_map", "pl_map", "map", "data", "intensity")
