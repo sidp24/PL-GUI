@@ -9,26 +9,36 @@ python pl_visualizer.py
 
 ## Flake labeling workflow
 
-One command walks every XY scan in `data/New/NPZs`, works out what each field of
-view holds, computes the flake's average PL, shows the matching `_PL.png` beside
-the live map, and asks for the flake ID:
+One command walks every XY scan in `data/New/NPZs`, shows the matching `_PL.png`
+beside the live map, and asks for the flake ID:
 
 ```powershell
-python flake_labeler.py             # resumes where you left off
+python flake_labeler.py             # resumes where you left off (scans in chronological order)
 python flake_labeler.py --restart   # back up the log and start over
 ```
 
+- **You draw the region**: drag a freehand loop around the flake on the map and
+  only the pixels inside your outline are measured — nothing is recorded until
+  a region is drawn. **Esc** clears the outline.
 - Type just the **group number** (e.g. `5`) and press **Enter** to record the
-  average; press **Enter** on an empty box to move on (an untouched scan is
-  marked skipped, so bare scans cost one keystroke). **Back / Next** only
-  navigate.
-- Several flakes or thicknesses in one scan: drag a rectangle around each
-  region, type the same group number, repeat.
+  region's average; press **Enter** on an empty box to move on (an untouched
+  scan is marked skipped, so bare scans cost one keystroke). **Back / Next**
+  only navigate.
+- Several flakes or thicknesses in one scan: draw a loop around each region,
+  type the same group number, repeat.
 - Outputs in `data/`: `flake_pl_measurements.csv` (one row per labeled region)
   and `flake_pl_summary.csv` (`Flake id, Thickness (nm), PL, Source scan,
   Repeats, Spread`). Thickness values you type into the summary survive
   regeneration. Both files are rewritten after every action, so quitting at any
   point is safe.
+
+### Scans in chronological order
+
+Scans are shown in the order they were taken (by timestamp in the filename), not alphabetically. This groups measurements of the same region together and makes it easy to spot drift in the laser power or sample condition over a session.
+
+### Exclude hotspots (outlier defects)
+
+Bright pixels and defects can skew a region's average. Enable **Exclude hotspots** and set the percentage (default 5%) to clip the brightest pixels before averaging. The `method` field records it (`lasso+mask+hotspot`). Hotspots are clipped *after* the substrate ceiling, so defects above the ceiling don't inflate the flake average.
 
 ### Letters are assigned automatically by PL
 
@@ -44,22 +54,23 @@ Because letters can shift when a new member changes a group's PL ordering,
 thickness values in the summary are keyed to the **measurement** (source scan +
 PL), not to the letter — they follow the flake, not the label.
 
-### Substrate vs flake is decided on absolute PL
+### The substrate ceiling is a guide, not the decision
 
-PL counts carry from run to run, so a fixed **substrate ceiling** (default 150
-counts, on the sample this was built against) means the same thing in every
-scan: pixels at or below it are substrate and are left out of the average. A
-per-scan split like Otsu cannot do this — it has to invent a boundary even on a
-field that is uniformly bare substrate, and on a scan that is mostly flake it
-picks off only the brightest core.
+You decide what gets measured by drawing the region; the fixed **substrate
+ceiling** (default 150 counts, on the sample this was built against) is there to
+help you draw it. PL counts carry from run to run, so the same ceiling means the
+same thing in every scan: the lime contour on the map traces everything above
+it — the flakes — so you can see exactly what to loop around. Ticking **Drop
+pixels at/below it** additionally strips substrate pixels that slipped inside
+your outline.
 
-Each scan is labeled with what it holds:
+Each scan is still labeled with what its field of view holds, as a sanity check:
 
 | Verdict | Meaning |
 | --- | --- |
 | `substrate only` | Nothing above the ceiling — bare, skip it. |
-| `flake + substrate` | The normal case; substrate pixels are excluded. |
-| `flake only` | Every pixel above the ceiling — no substrate in view, so the whole field is averaged. |
+| `flake + substrate` | The normal case. |
+| `flake only` | Every pixel above the ceiling — no substrate in view. |
 | `unclear` | A flat field straddling the ceiling — judge it by eye. |
 
 The ceiling is editable per scan (a session run at a different power may need
@@ -76,13 +87,12 @@ The green line on the colorbar marks the ceiling.
 
 Rescanning adds no new information, so re-measurements of the same member
 collapse and the **newest one counts**. Two measurements of a group are treated
-as the same member when they are the same scan re-measured whole-field (a
-ceiling tweak), or when they come from scans covering the same region —
+as the same member when they come from scans covering the same region —
 identical files, or a rerun found by spatial correlation. Rerun scans are
 flagged in a banner with whatever the twin was labeled. The superseded rows stay
 in the log, and the summary reports `Source scan`, `Repeats` and `Spread` (the
 max−min across repeats) so a real disagreement between scans is visible instead
-of being buried in a mean. Distinct regions — separate rectangles, or different
+of being buried in a mean. Distinct regions — separate loops, or different
 non-twin scans — are distinct members and get their own letters.
 
 The labeler is independent of `pl_visualizer.py`, which still opens individual

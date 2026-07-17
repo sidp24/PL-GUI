@@ -1,15 +1,16 @@
 """One-command flake labeling workflow for the new GUI XY scans.
 
-Walks every ``*XY_scan*.npz`` in the scan folder, works out what the field of
-view actually holds, shows the matching ``*_PL.png`` next to the live map, and
-lets you type the flake ID for each scan.
+Walks every ``*XY_scan*.npz`` in the scan folder, shows the matching
+``*_PL.png`` next to the live map, and lets you type the flake ID for each scan.
 
-Substrate is separated from flake by an ABSOLUTE PL ceiling, not by a per-scan
-split: PL counts carry from run to run, so a fixed level means the same thing in
-every scan, while a per-scan split (Otsu and friends) has to invent a boundary
-even on a field that is uniformly bare substrate or uniformly flake. The map is
-drawn on an absolute colour scale for the same reason - the per-scan colours in
-the PNG make a bare substrate scan look like it has structure.
+YOU decide what gets measured: drag a freehand loop around the flake on the map
+and only the pixels inside your outline count. Nothing is recorded until a
+region is drawn - the tool never picks the region for you. The absolute PL
+ceiling is kept as a guide (the lime contour shows what sits above it, and the
+verdict says what the field of view holds), and can optionally strip substrate
+pixels that slipped inside your outline. The map is drawn on an absolute colour
+scale because PL counts carry from run to run - the per-scan colours in the PNG
+make a bare substrate scan look like it has structure.
 
     python flake_labeler.py             # resumes where you left off
     python flake_labeler.py --restart   # relabel everything from scratch
@@ -47,7 +48,9 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from matplotlib.widgets import RectangleSelector
+from matplotlib.widgets import LassoSelector
+from matplotlib.path import Path as MplPath
+from matplotlib.patches import Polygon
 import matplotlib.image as mpimg
 
 GROUP_RE = re.compile(r"^\d+$")
@@ -126,7 +129,7 @@ def classify_field(vals, ceiling):
                 "nothing above %g counts - bare substrate, skip it" % ceiling)
     if above > 0.98:
         return ("flake only", False,
-                "every pixel above %g - no substrate in view, whole field averaged" % ceiling)
+                "every pixel above %g - no substrate in view" % ceiling)
     if contrast < UNIFORM_CONTRAST:
         return ("unclear", True,
                 "flat field (x%.1f range), %.0f%% above %g - check it by eye"
@@ -185,7 +188,8 @@ class FlakeLabeler(tk.Tk):
         self.ceiling_line = None
         self.mask_contour = None
         self.selector = None
-        self.rect_extents = None
+        self.region_mask = None
+        self.region_patch = None
         self.verdict = ""
 
         arrays = {}
@@ -378,14 +382,15 @@ class FlakeLabeler(tk.Tk):
                                         justify="left", wraplength=250)
         self.verdict_detail.pack(anchor="w")
 
-        auto_box = ttk.LabelFrame(side, text="Flake average", padding=6)
+        auto_box = ttk.LabelFrame(side, text="Drawn region (draw on the map)", padding=6)
         auto_box.pack(fill="x", pady=(6, 0))
         self.auto_big = ttk.Label(auto_box, text="—", style="Big.TLabel")
         self.auto_big.pack(anchor="w")
         self.auto_detail = ttk.Label(auto_box, text="", style="Mono.TLabel", justify="left")
         self.auto_detail.pack(anchor="w")
+        ttk.Button(auto_box, text="Clear region (Esc)", command=self.clear_selection).pack(fill="x", pady=(4, 0))
 
-        thr_box = ttk.LabelFrame(side, text="Substrate ceiling (absolute PL)", padding=6)
+        thr_box = ttk.LabelFrame(side, text="Substrate ceiling (guide)", padding=6)
         thr_box.pack(fill="x", pady=(6, 0))
         self.ceiling = tk.DoubleVar(value=self.cfg["substrate_ceiling"])
         self.thr_slider = ttk.Scale(thr_box, variable=self.ceiling, from_=0, to=1,
@@ -398,18 +403,30 @@ class FlakeLabeler(tk.Tk):
         self.thr_entry.bind("<Return>", self._thr_typed)
         ttk.Button(thr_row, text="Global", width=7, command=self.use_global_ceiling).pack(side="left", padx=4)
         ttk.Button(thr_row, text="Save as global", command=self.save_global_ceiling).pack(side="left")
-        ttk.Label(thr_box, text="Same counts in every scan -\npixels at or below are substrate.",
+        self.use_mask = tk.BooleanVar(value=False)
+        ttk.Checkbutton(thr_box, text="Drop pixels at/below it from\nthe drawn region",
+                        variable=self.use_mask, command=self.refresh_stats).pack(anchor="w", pady=(3, 0))
+        ttk.Label(thr_box, text="Lime contour marks what is above.\nYour outline decides what counts.",
                   style="Mono.TLabel", justify="left").pack(anchor="w", pady=(3, 0))
 
-        sel_box = ttk.LabelFrame(side, text="Region (drag on the map)", padding=6)
-        sel_box.pack(fill="x", pady=(6, 0))
-        self.use_mask = tk.BooleanVar(value=True)
-        ttk.Checkbutton(sel_box, text="Exclude substrate pixels",
-                        variable=self.use_mask, command=self.refresh_stats).pack(anchor="w")
-        self.sel_detail = ttk.Label(sel_box, text="none - whole field is used",
-                                    style="Mono.TLabel", justify="left")
-        self.sel_detail.pack(anchor="w", pady=(3, 0))
-        ttk.Button(sel_box, text="Clear region (Esc)", command=self.clear_selection).pack(fill="x", pady=(4, 0))
+        hot_box = ttk.LabelFrame(side, text="Outlier hotspots", padding=6)
+        hot_box.pack(fill="x", pady=(6, 0))
+        self.exclude_hotspots = tk.BooleanVar(value=False)
+        ttk.Checkbutton(hot_box, text="Exclude hotspots (top N%)",
+                        variable=self.exclude_hotspots, command=self.refresh_stats).pack(anchor="w")
+        self.hotspot_pct = tk.DoubleVar(value=5.0)
+        hot_row = ttk.Frame(hot_box)
+        hot_row.pack(fill="x", pady=(3, 0))
+        ttk.Label(hot_row, text="top").pack(side="left", padx=3)
+        self.hot_slider = ttk.Scale(hot_row, variable=self.hotspot_pct, from_=0, to=20,
+                                    command=lambda _v: self.refresh_stats())
+        self.hot_slider.pack(side="left", fill="x", expand=True)
+        self.hot_entry = ttk.Entry(hot_row, width=5)
+        self.hot_entry.pack(side="left", padx=3)
+        self.hot_entry.bind("<Return>", self._hot_typed)
+        ttk.Label(hot_row, text="%").pack(side="left")
+        ttk.Label(hot_box, text="Remove bright pixels/defects\nfrom the average.",
+                  style="Mono.TLabel", justify="left").pack(anchor="w", pady=(3, 0))
 
         add_box = ttk.LabelFrame(side, text="Label", padding=6)
         add_box.pack(fill="x", pady=(6, 0))
@@ -432,7 +449,8 @@ class FlakeLabeler(tk.Tk):
         ttk.Button(btns, text="Clear scan", command=self.clear_scan).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         ttk.Label(side, style="Mono.TLabel", justify="left", text=(
-            "Enter with a number = add\n"
+            "Drag a loop around a flake,\n"
+            "then Enter with a number = add\n"
             "Enter, box empty    = next scan\n"
             "  (marks it skipped if nothing\n"
             "   was recorded)\n"
@@ -474,7 +492,8 @@ class FlakeLabeler(tk.Tk):
         except Exception as exc:
             self.data = self.x = self.y = None
             messagebox.showerror("Could not read scan", "%s\n%s" % (scan.name, exc))
-        self.rect_extents = None
+        self.region_mask = None
+        self.region_patch = None   # its artist dies with ax_map.clear() below
         self.progress.config(text="Scan %d / %d - %s" % (self.index + 1, len(self.scans), scan.name))
         self._show_twin_note(scan)
 
@@ -510,7 +529,7 @@ class FlakeLabeler(tk.Tk):
             # A fresh scan starts from the global ceiling, so one odd scan's
             # override never silently follows you into the next one.
             self.ceiling.set(self.cfg["substrate_ceiling"])
-        self.refresh_stats(auto_mode=True)
+        self.refresh_stats()
         self.refresh_recorded()
         self.fid_entry.delete(0, "end")
         self.fid_entry.focus_set()
@@ -532,28 +551,24 @@ class FlakeLabeler(tk.Tk):
                               "   - no need to measure it twice")
         self.twin_note.pack(fill="x")
 
-    def _stats(self, extents=None, mask=None):
-        """Stats of the pixels that count: whole field or a region, substrate
-        excluded unless the field holds no substrate."""
-        if self.data is None:
+    def _stats(self, region=None, mask=None):
+        """Stats of the pixels the user drew (a boolean map mask), with substrate
+        and hotspots optionally clipped out of the drawn region."""
+        if self.data is None or region is None:
             return None
         ceiling = float(self.ceiling.get())
         mask = self.use_mask.get() if mask is None else mask
-        if extents is None:
-            vals = self.data.ravel()
-            method = "field"
-        else:
-            xa, xb, ya, yb = extents
-            ix = np.where((self.x >= xa) & (self.x <= xb))[0]
-            iy = np.where((self.y >= ya) & (self.y <= yb))[0]
-            if not len(ix) or not len(iy):
-                return None
-            vals = self.data[np.ix_(iy, ix)].ravel()
-            method = "rect"
+        vals = self.data[region]
+        method = "lasso"
         vals = vals[np.isfinite(vals)]
         if mask:
             vals = vals[vals > ceiling]
             method += "+mask"
+        if self.exclude_hotspots.get() and vals.size > 0:
+            pct = float(self.hotspot_pct.get())
+            cutoff = np.percentile(vals, 100 - pct)
+            vals = vals[vals <= cutoff]
+            method += "+hotspot"
         if vals.size == 0:
             return None
         return {"pl_mean": float(vals.mean()), "pl_median": float(np.median(vals)),
@@ -561,40 +576,37 @@ class FlakeLabeler(tk.Tk):
                 "method": method, "ceiling": "%.6g" % ceiling if mask else "",
                 "verdict": self.verdict}
 
-    def refresh_stats(self, auto_mode=False):
+    def refresh_stats(self):
         self.thr_entry.delete(0, "end")
         self.thr_entry.insert(0, "%.6g" % self.ceiling.get())
+        self.hot_entry.delete(0, "end")
+        self.hot_entry.insert(0, "%.1f" % self.hotspot_pct.get())
         if self.data is None:
             return
         finite = self.data[np.isfinite(self.data)]
-        verdict, mask, detail = classify_field(finite, float(self.ceiling.get()))
+        verdict, _mask, detail = classify_field(finite, float(self.ceiling.get()))
         self.verdict = verdict
         colour = {"substrate only": "#b54708", "flake only": "#0b6b3a",
                   "unclear": "#8a6d00", "flake + substrate": "#243b53",
                   "empty": "#b54708"}[verdict]
         self.verdict_label.config(text=verdict.upper(), foreground=colour)
         self.verdict_detail.config(text=detail)
-        # The verdict decides whether substrate is excluded; the user can still
-        # override it, and dragging a region never re-forces the default.
-        if auto_mode:
-            self.use_mask.set(mask)
-        stats = self._stats()
-        if stats is None:
+        stats = self._stats(self.region_mask)
+        if self.region_mask is None:
             self.auto_big.config(text="—")
-            self.auto_detail.config(text="nothing above the ceiling\n(bare substrate -> skip)")
+            self.auto_detail.config(text="drag a loop around the flake\non the map to measure it")
+        elif stats is None:
+            self.auto_big.config(text="—")
+            self.auto_detail.config(text="nothing to measure in the region\n(all at/below the ceiling?)")
         else:
             self.auto_big.config(text="%.1f" % stats["pl_mean"])
+            hotspot_note = ""
+            if "hotspot" in stats["method"]:
+                pct = float(self.hotspot_pct.get())
+                hotspot_note = "  (excl top %.0f%%)" % pct
             self.auto_detail.config(
-                text="median %.1f  std %.1f\nn=%d px  %s"
-                     % (stats["pl_median"], stats["pl_std"], stats["n_pixels"], stats["method"]))
-        if self.rect_extents is None:
-            self.sel_detail.config(text="none - whole field is used")
-        else:
-            sel = self._stats(self.rect_extents)
-            self.sel_detail.config(text=("empty region" if sel is None else
-                                         "mean %.1f  median %.1f\nstd %.1f  n=%d px"
-                                         % (sel["pl_mean"], sel["pl_median"],
-                                            sel["pl_std"], sel["n_pixels"])))
+                text="median %.1f  std %.1f\nn=%d px  %s%s"
+                     % (stats["pl_median"], stats["pl_std"], stats["n_pixels"], stats["method"], hotspot_note))
         self._draw_mask()
 
     def _draw_mask(self):
@@ -609,7 +621,8 @@ class FlakeLabeler(tk.Tk):
         if self.data is None:
             return
         ceiling = float(self.ceiling.get())
-        if self.use_mask.get() and np.isfinite(self.data).any():
+        # Always drawn: the contour is the guide you trace when outlining.
+        if np.isfinite(self.data).any():
             mask = (self.data > ceiling).astype(float)
             if 0 < mask.sum() < mask.size:
                 self.mask_contour = self.ax_map.contour(
@@ -629,12 +642,21 @@ class FlakeLabeler(tk.Tk):
         except ValueError:
             self.set_status("Ceiling must be a number")
             return "break"
-        self.refresh_stats(auto_mode=True)
+        self.refresh_stats()
         return "break"   # keep this Return out of the window-level add/next binding
+
+    def _hot_typed(self, _event=None):
+        try:
+            self.hotspot_pct.set(float(self.hot_entry.get()))
+        except ValueError:
+            self.set_status("Hotspot % must be a number")
+            return "break"
+        self.refresh_stats()
+        return "break"
 
     def use_global_ceiling(self):
         self.ceiling.set(self.cfg["substrate_ceiling"])
-        self.refresh_stats(auto_mode=True)
+        self.refresh_stats()
         self.set_status("Back to the global ceiling %g" % self.cfg["substrate_ceiling"])
 
     def save_global_ceiling(self):
@@ -644,36 +666,47 @@ class FlakeLabeler(tk.Tk):
                         % self.cfg["substrate_ceiling"])
 
     def _make_selector(self):
-        """Build a fresh rectangle selector.
+        """Build a fresh freehand lasso selector on the (freshly cleared) map axes.
 
-        Recreated rather than hidden: set_visible(False) sticks, because the
-        extents setter puts the artists back to whatever _visible says, so a
-        hidden selector would leave every later drag invisible - and dragging a
-        region per flake is the whole point on a multi-flake scan.
+        The lasso's own line only lives while the mouse is down, so the finished
+        outline is redrawn as a persistent Polygon patch in _lasso_drawn.
         """
         if self.selector is not None:
             self.selector.disconnect_events()
-            for artist in self.selector.artists:
-                try:
-                    artist.remove()
-                except (ValueError, NotImplementedError):
-                    pass   # already gone with ax.clear()
         # Blitting: a full redraw of this figure is ~100 ms, which makes a drag
         # crawl. The stale background it can leave behind is cleared by the
         # draw_idle() that refresh_stats() ends with.
-        self.selector = RectangleSelector(
-            self.ax_map, self._rect_drawn, useblit=True, button=[1], interactive=True,
-            props=dict(facecolor="none", edgecolor="black", linestyle="--", linewidth=1.5))
+        self.selector = LassoSelector(
+            self.ax_map, self._lasso_drawn, useblit=True, button=[1],
+            props=dict(color="black", linestyle="--", linewidth=1.5))
 
-    def _rect_drawn(self, e1, e2):
-        if e1.xdata is None or e2.xdata is None:
+    def _lasso_drawn(self, verts):
+        if self.data is None or len(verts) < 3:
             return
-        self.rect_extents = (*sorted((e1.xdata, e2.xdata)), *sorted((e1.ydata, e2.ydata)))
+        XX, YY = np.meshgrid(self.x, self.y)
+        inside = MplPath(verts).contains_points(np.column_stack([XX.ravel(), YY.ravel()]))
+        region = inside.reshape(self.data.shape)
+        if not region.any():
+            self.set_status("That loop holds no pixels - draw it a little bigger")
+            return
+        self.region_mask = region
+        self._remove_region_patch()
+        self.region_patch = Polygon(verts, closed=True, fill=False,
+                                    edgecolor="black", linestyle="--", linewidth=1.5)
+        self.ax_map.add_patch(self.region_patch)
         self.refresh_stats()
 
+    def _remove_region_patch(self):
+        if self.region_patch is not None:
+            try:
+                self.region_patch.remove()
+            except ValueError:
+                pass   # already gone with ax.clear()
+            self.region_patch = None
+
     def clear_selection(self):
-        self.rect_extents = None
-        self._make_selector()
+        self.region_mask = None
+        self._remove_region_patch()
         self.refresh_stats()
 
     # ------------------------------------------------------------- actions
@@ -687,9 +720,12 @@ class FlakeLabeler(tk.Tk):
             else:
                 self.set_status("Bad group %r - type the flake/group number, e.g. 5" % group)
             return
-        stats = self._stats(self.rect_extents)
+        if self.region_mask is None:
+            self.set_status("Draw the region first - drag a loop around the flake on the map")
+            return
+        stats = self._stats(self.region_mask)
         if stats is None:
-            self.set_status("Nothing to measure - no pixels above the ceiling")
+            self.set_status("Nothing to measure inside that loop - draw it again")
             return
         scan = self.scans[self.index].name
         # A new measurement supersedes a skip of the same scan.
@@ -818,7 +854,12 @@ def main():
                     help="back up the measurement log and start labeling from scratch")
     args = ap.parse_args()
 
-    scans = sorted(args.npz_dir.glob("*XY_scan*.npz")) or sorted(args.npz_dir.glob("*.npz"))
+    candidates = sorted(args.npz_dir.glob("*XY_scan*.npz")) or sorted(args.npz_dir.glob("*.npz"))
+    # Sort chronologically by extracting timestamp from filename: GUI_YYYY-MM-DD_HH-MM-SS_...
+    try:
+        scans = sorted(candidates, key=lambda p: p.name[4:23])
+    except (IndexError, ValueError):
+        scans = candidates
     if not scans:
         raise SystemExit("No .npz scans found in %s" % args.npz_dir)
     log_path = args.out_dir / "flake_pl_measurements.csv"
